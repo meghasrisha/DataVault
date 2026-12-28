@@ -1,6 +1,12 @@
 # DataVault
 
-A simple database with a command-line interface, written in C++17. Records are kept in memory while it runs and saved to a text file when you quit. Hash indexes make lookups fast.
+A small database engine with a command-line interface, written from scratch in C++17 with no external libraries.
+
+- Several named tables, each with records that can have any fields
+- `SELECT`, `UPDATE` and `DELETE` with `WHERE` conditions, and a simple `JOIN`
+- Hash indexes for fast lookups, with a built-in benchmark
+- Saves everything to a readable text file
+- Built-in automated tests
 
 ## Build and run
 
@@ -9,71 +15,117 @@ g++ -std=c++17 -Wall -Wextra main.cpp -o datavault.exe
 .\datavault.exe
 ```
 
+## Run the tests
+
+```powershell
+.\datavault.exe --test
+```
+
+This runs nine test functions, prints `PASS` or `FAIL` for each, and exits with code 1 if any fail. They cover insert, `WHERE`, update, delete, index correctness, separate tables, saving and loading, `JOIN`, and invalid commands. The tests do not touch your saved data.
+
 ## Commands
+
+### Records
+
+These apply to the current table, which is shown in the prompt.
 
 | Command | What it does |
 |---|---|
 | `INSERT key=value [key=value ...]` | Adds a record with any number of fields |
-| `SELECT ALL` | Shows every record in an aligned table |
+| `SELECT ALL` | Shows every record in aligned columns |
 | `SELECT WHERE field=value` | Shows only the matching records |
 | `UPDATE WHERE field=value SET field2=value2 [field3=value3 ...]` | Changes fields in the matching records |
 | `DELETE WHERE field=value` | Removes the matching records |
-| `INDEX field` | Builds an index so that lookups on that field are fast |
+
+### Tables
+
+| Command | What it does |
+|---|---|
+| `CREATE TABLE name` | Adds a new, empty table |
+| `USE TABLE name` | Switches the current table |
+| `SHOW TABLES` | Lists every table and marks the current one with `*` |
+| `JOIN table ON field` | Combines records of the current table and another one that have the same value in a field |
+
+### Other
+
+| Command | What it does |
+|---|---|
+| `INDEX field` | Builds an index on the current table so that lookups on that field are fast |
 | `BENCHMARK` | Times indexed and full-scan lookups on generated data |
 | `HELP` | Lists the commands |
-| `QUIT` | Saves the table and exits |
+| `QUIT` | Saves every table and exits |
 
 - Any `WHERE` can have more conditions joined with `AND`, e.g. `SELECT WHERE age=21 AND name=Asha`.
-- Commands work in any letter case. Field names and values must match exactly.
+- Commands work in any letter case. Table names, field names and values must match exactly.
 - `UPDATE` adds the field if a matching record does not have it yet.
+- The program starts in a table called `main`, so you can use it without creating any tables.
+- `JOIN` leaves out records with no match. If both tables have another field with the same name, the second one is shown as `table.field`.
 
 ## Example
 
 ```text
-datavault> INSERT name=Asha age=21
+datavault:main> CREATE TABLE students
+Table students created. Type USE TABLE students to switch to it.
+datavault:main> USE TABLE students
+Now using table students.
+datavault:students> INSERT student_id=1 name=Asha age=21
 1 record inserted.
-datavault> INSERT name=Ravi age=22 city=Hyderabad
+datavault:students> INSERT student_id=2 name=Ravi age=22
 1 record inserted.
-datavault> INSERT name=Meena age=21 city=Pune
-1 record inserted.
-datavault> SELECT WHERE age=21
-| age | city | name  |
-|-----|------|-------|
-| 21  |      | Asha  |
-| 21  | Pune | Meena |
-2 record(s).
-(full scan: checked every record)
-datavault> INDEX age
-Index built on age: 2 different value(s).
-datavault> SELECT WHERE age=22
-| age | city      | name |
-|-----|-----------|------|
-| 22  | Hyderabad | Ravi |
+datavault:students> SELECT WHERE name=Asha
+| age | name | student_id |
+|-----|------|------------|
+| 21  | Asha | 1          |
 1 record(s).
-(fast lookup: used the index on age)
-datavault> UPDATE WHERE name=Asha SET city=Delhi
+(fast lookup: used the index on name)
+datavault:students> UPDATE WHERE name=Ravi SET age=23
 1 record(s) updated.
-datavault> DELETE WHERE age=21 AND name=Meena
-1 record(s) deleted.
-datavault> SELECT ALL
-| age | city      | name |
-|-----|-----------|------|
-| 21  | Delhi     | Asha |
-| 22  | Hyderabad | Ravi |
+datavault:students> CREATE TABLE courses
+Table courses created. Type USE TABLE courses to switch to it.
+datavault:students> USE TABLE courses
+Now using table courses.
+datavault:courses> INSERT student_id=1 course=DSA
+1 record inserted.
+datavault:courses> INSERT student_id=2 course=Maths
+1 record inserted.
+datavault:courses> USE TABLE students
+Now using table students.
+datavault:students> JOIN courses ON student_id
+| age | course | name | student_id |
+|-----|--------|------|------------|
+| 21  | DSA    | Asha | 1          |
+| 23  | Maths  | Ravi | 2          |
 2 record(s).
-datavault> QUIT
-Saved 2 record(s) to datavault.txt.
+datavault:students> QUIT
+Saved 4 record(s) in 3 table(s) to datavault.txt.
 Goodbye!
 ```
 
+## Architecture
+
+```text
+Database                  every table by name, and which one is current
+ +-- Table                one per CREATE TABLE
+      +-- records         std::vector of Record
+      |    +-- Record     std::map from field name to value
+      +-- indexes         one FieldIndex per indexed field
+           +-- FieldIndex std::unordered_map from value to record positions
+```
+
+Each command goes through two steps:
+
+1. `parseCommand` turns a line of text into a `Command` struct. It never touches the data.
+2. `runCommand` carries out the `Command` on the `Database`.
+
+Records can only be changed through the `Table` class, which updates the indexes at the same time, so the two cannot get out of step.
+
 ## Indexing
 
-An index is a `std::unordered_map` from each value of a field to the positions of the records that have it, e.g. `"Asha" -> [0, 4]`.
+An index maps each value of a field to the positions of the records that have it, e.g. `"Asha" -> [0, 4]`.
 
-- `name` is indexed automatically. `INDEX field` adds an index on any other field, and several can exist at once.
+- `name` is indexed automatically in every table. `INDEX field` adds an index on any other field, and several can exist at once.
 - `SELECT`, `UPDATE` and `DELETE` use an index if the condition has an indexed field, and scan every record if not. When several indexes fit, the one with the fewest records to check is used.
-- `INSERT`, `UPDATE` and `DELETE` update every index, so it always matches the data.
-- Indexes are not saved. The `name` index is rebuilt on startup; run `INDEX field` again for others.
+- Indexes are not saved. The `name` indexes are rebuilt on startup; run `INDEX field` again for others.
 
 ### Why is the indexed lookup faster?
 
@@ -95,24 +147,25 @@ Each time is the average of 100 lookups, in microseconds. The benchmark uses its
 
 ## File format
 
-The table is saved to `datavault.txt` in the folder you run the program from, and loaded from there on the next start. Each line is one record, with `key=value` fields separated by `;`:
+All tables are saved to one file, `datavault.txt`, in the folder you run the program from. They are loaded from there on the next start.
 
 ```text
-age=21;city=Delhi;name=Asha
-age=22;city=Hyderabad;name=Ravi
+[courses]
+course=DSA;student_id=1
+course=Maths;student_id=2
+[main]
+[students]
+age=21;name=Asha;student_id=1
+age=23;name=Ravi;student_id=2
 ```
 
-If the file has a line that cannot be read, the program shows the line number and stops without changing the file.
-
-## How it works
-
-- Each record is a `std::map<std::string, std::string>`, and the table is a `std::vector` of records.
-- `parseCommand` turns a line of text into a `Command` struct. It never touches the table.
-- `runCommand` carries out a `Command` on the database, which holds the table and its indexes.
-- `findRecords` finds the matching records, using an index when there is one.
-- Invalid commands print an error and the program keeps running.
+- A line with a name in square brackets starts a table. The records after it belong to that table.
+- Every other line is one record, with `key=value` fields separated by `;`.
+- Records before the first table line go into `main`, so files from older versions still load.
+- If a line cannot be read, the program shows its number and stops without changing the file.
 
 ## Limits
 
 - Values cannot contain spaces or `;`.
+- Table names can only contain letters, digits and `_`.
 - Changes are saved on `QUIT`. Closing the window without it loses them.
