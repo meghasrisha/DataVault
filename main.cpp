@@ -1,13 +1,14 @@
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <iterator>
 #include <map>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 // DataVault: a small database with a command-line interface.
@@ -17,9 +18,20 @@
 using Record = std::map<std::string, std::string>;
 using Table = std::vector<Record>;
 
-const std::string SAVE_FILE = "datavault.txt";
+// An index maps each value of one field to the positions of the records that have it,
+// e.g. for name: {"Asha": [0, 4], "Ravi": [1]}. Positions are kept in ascending order.
+using FieldIndex = std::unordered_map<std::string, std::vector<size_t>>;
 
-enum class Action { Insert, SelectAll, SelectWhere, Update, Delete, Help, Quit, Invalid };
+// The records plus every index on them, keyed by field name.
+struct Database {
+    Table table;
+    std::map<std::string, FieldIndex> indexes;
+};
+
+const std::string SAVE_FILE = "datavault.txt";
+const std::string DEFAULT_INDEX = "name";
+
+enum class Action { Insert, SelectAll, SelectWhere, Update, Delete, Index, Benchmark, Help, Quit, Invalid };
 
 // What the user asked for, after parsing. The parser fills this in and
 // runCommand() carries it out, so neither needs to know how the other works.
@@ -27,6 +39,7 @@ struct Command {
     Action action = Action::Invalid;
     Record where;       // conditions that a record must match
     Record values;      // fields to insert, or fields to change
+    std::string field;  // field to index
     std::string error;  // what went wrong when action is Invalid
 };
 
@@ -159,6 +172,15 @@ Command parseCommand(const std::vector<std::string>& tokens) {
                 command.error = "unexpected '" + tokens[pos] + "'. Join conditions with AND.";
             }
         }
+    } else if (name == "INDEX") {
+        if (tokens.size() != 2 || tokens[1].find_first_of("=;") != std::string::npos) {
+            command.error = "INDEX needs one field name, e.g. INDEX age.";
+        } else {
+            command.field = tokens[1];
+            command.action = Action::Index;
+        }
+    } else if (name == "BENCHMARK") {
+        command.action = Action::Benchmark;
     } else if (name == "HELP") {
         command.action = Action::Help;
     } else if (name == "QUIT") {
@@ -167,6 +189,76 @@ Command parseCommand(const std::vector<std::string>& tokens) {
         command.error = "unknown command '" + tokens[0] + "'. Type HELP.";
     }
     return command;
+}
+
+// ---------- Indexing and lookup ----------
+
+FieldIndex buildIndex(const Table& table, const std::string& field) {
+    FieldIndex index;
+    for (size_t pos = 0; pos < table.size(); pos++) {
+        auto found = table[pos].find(field);
+        if (found != table[pos].end()) index[found->second].push_back(pos);
+    }
+    return index;
+}
+
+void addToIndex(FieldIndex& index, const std::string& value, size_t pos) {
+    std::vector<size_t>& positions = index[value];
+    positions.insert(std::lower_bound(positions.begin(), positions.end(), pos), pos);
+}
+
+void removeFromIndex(FieldIndex& index, const std::string& value, size_t pos) {
+    std::vector<size_t>& positions = index[value];
+    positions.erase(std::lower_bound(positions.begin(), positions.end(), pos));
+    if (positions.empty()) index.erase(value);
+}
+
+// True if the record has every field in the condition with exactly that value.
+bool matches(const Record& record, const Record& where) {
+    for (const auto& [key, value] : where) {
+        auto found = record.find(key);
+        if (found == record.end() || found->second != value) return false;
+    }
+    return true;
+}
+
+// Slow path: checks every record.
+std::vector<size_t> scanTable(const Table& table, const Record& where) {
+    std::vector<size_t> found;
+    for (size_t pos = 0; pos < table.size(); pos++) {
+        if (matches(table[pos], where)) found.push_back(pos);
+    }
+    return found;
+}
+
+// Returns the positions of the matching records. If a field in the condition has an
+// index, only the records it lists are checked. usedIndex is set to that field, or to
+// "" after a full scan.
+std::vector<size_t> findRecords(const Database& db, const Record& where, std::string& usedIndex) {
+    usedIndex = "";
+    const std::vector<size_t>* candidates = nullptr;
+    for (const auto& [field, value] : where) {
+        auto index = db.indexes.find(field);
+        if (index == db.indexes.end()) continue;
+
+        auto entry = index->second.find(value);
+        if (entry == index->second.end()) {  // the index knows that no record has this value
+            usedIndex = field;
+            return {};
+        }
+        // With several indexes to choose from, the shortest list means the least work
+        if (candidates == nullptr || entry->second.size() < candidates->size()) {
+            candidates = &entry->second;
+            usedIndex = field;
+        }
+    }
+    if (candidates == nullptr) return scanTable(db.table, where);
+
+    std::vector<size_t> found;
+    for (size_t pos : *candidates) {
+        if (matches(db.table[pos], where)) found.push_back(pos);
+    }
+    return found;
 }
 
 // ---------- Execution: Command -> result ----------
@@ -178,6 +270,8 @@ void printHelp() {
               << "  SELECT WHERE field=value                      Show matching records\n"
               << "  UPDATE WHERE field=value SET field2=value2    Change matching records\n"
               << "  DELETE WHERE field=value                      Remove matching records\n"
+              << "  INDEX field                                   Make lookups on a field fast\n"
+              << "  BENCHMARK                                     Time indexed and full-scan lookups\n"
               << "  HELP                                          Show this list\n"
               << "  QUIT                                          Save and exit\n"
               << "Add more conditions with AND, e.g. SELECT WHERE age=21 AND name=Asha\n";
@@ -216,15 +310,6 @@ void printTable(const Table& table) {
     std::cout << table.size() << " record(s).\n";
 }
 
-// True if the record has every field in the condition with exactly that value.
-bool matches(const Record& record, const Record& where) {
-    for (const auto& [key, value] : where) {
-        auto found = record.find(key);
-        if (found == record.end() || found->second != value) return false;
-    }
-    return true;
-}
-
 void selectAll(const Table& table) {
     if (table.empty()) {
         std::cout << "The table is empty.\n";
@@ -233,58 +318,175 @@ void selectAll(const Table& table) {
     printTable(table);
 }
 
-void selectWhere(const Table& table, const Record& where) {
+void insertRecord(Database& db, const Record& record) {
+    size_t pos = db.table.size();
+    db.table.push_back(record);
+    for (auto& [field, index] : db.indexes) {
+        auto found = record.find(field);
+        if (found != record.end()) addToIndex(index, found->second, pos);
+    }
+}
+
+void selectWhere(const Database& db, const Record& where) {
+    std::string usedIndex;
     Table found;
-    std::copy_if(table.begin(), table.end(), std::back_inserter(found),
-                 [&](const Record& record) { return matches(record, where); });
+    for (size_t pos : findRecords(db, where, usedIndex)) {
+        found.push_back(db.table[pos]);
+    }
 
     if (found.empty()) {
         std::cout << "No matching records.\n";
-        return;
+    } else {
+        printTable(found);
     }
-    printTable(found);
+    if (usedIndex.empty()) {
+        std::cout << "(full scan: checked every record)\n";
+    } else {
+        std::cout << "(fast lookup: used the index on " << usedIndex << ")\n";
+    }
 }
 
-void updateWhere(Table& table, const Record& where, const Record& values) {
-    size_t count = 0;
-    for (Record& record : table) {  // Record& so we change the real record, not a copy
-        if (!matches(record, where)) continue;
+size_t updateWhere(Database& db, const Record& where, const Record& values) {
+    std::string usedIndex;
+    std::vector<size_t> positions = findRecords(db, where, usedIndex);
+    for (size_t pos : positions) {
+        Record& record = db.table[pos];  // Record& so we change the real record, not a copy
         for (const auto& [key, value] : values) {
+            auto index = db.indexes.find(key);
+            if (index != db.indexes.end()) {
+                // Move this record from its old value's list to the new one
+                auto old = record.find(key);
+                if (old != record.end()) removeFromIndex(index->second, old->second, pos);
+                addToIndex(index->second, value, pos);
+            }
             record[key] = value;
         }
-        count++;
     }
-    std::cout << count << " record(s) updated.\n";
+    return positions.size();
 }
 
-void deleteWhere(Table& table, const Record& where) {
-    // Build a new table of the records to keep, which is safer than erasing while looping
+size_t deleteWhere(Database& db, const Record& where) {
+    std::string usedIndex;
+    std::vector<size_t> doomed = findRecords(db, where, usedIndex);
+    if (doomed.empty()) return 0;
+
+    // Build a new table of the records to keep, noting where each one moves to
+    const size_t DELETED = db.table.size();
+    std::vector<size_t> newPosition(db.table.size(), DELETED);
     Table kept;
-    for (const Record& record : table) {
-        if (!matches(record, where)) kept.push_back(record);
+    size_t next = 0;  // next entry of doomed, which is in ascending order
+    for (size_t pos = 0; pos < db.table.size(); pos++) {
+        if (next < doomed.size() && doomed[next] == pos) {
+            next++;
+        } else {
+            newPosition[pos] = kept.size();
+            kept.push_back(db.table[pos]);
+        }
     }
-    std::cout << table.size() - kept.size() << " record(s) deleted.\n";
-    table = kept;
+    db.table = kept;
+
+    // Records after a deleted one moved up, so correct the positions in every index
+    for (auto& [field, index] : db.indexes) {
+        for (auto entry = index.begin(); entry != index.end();) {
+            std::vector<size_t> positions;
+            for (size_t pos : entry->second) {
+                if (newPosition[pos] != DELETED) positions.push_back(newPosition[pos]);
+            }
+            if (positions.empty()) {
+                entry = index.erase(entry);
+            } else {
+                entry->second = positions;
+                ++entry;
+            }
+        }
+    }
+    return doomed.size();
+}
+
+void createIndex(Database& db, const std::string& field) {
+    if (db.indexes.count(field) > 0) {
+        std::cout << "There is already an index on " << field << ".\n";
+        return;
+    }
+    db.indexes[field] = buildIndex(db.table, field);
+    std::cout << "Index built on " << field << ": " << db.indexes[field].size() << " different value(s).\n";
+}
+
+// Times the same lookups with and without an index, on generated data of growing size.
+// It uses its own database, so the user's records are not touched.
+void runBenchmark() {
+    using Clock = std::chrono::steady_clock;
+    using Microseconds = std::chrono::duration<double, std::micro>;
+    const size_t LOOKUPS = 100;
+
+    std::cout << "Average time for one SELECT WHERE name=... lookup (" << LOOKUPS << " lookups each):\n"
+              << "| records | full scan (us) | index (us) | speedup |\n"
+              << "|---------|----------------|------------|---------|\n";
+
+    for (size_t size : {1000, 10000, 100000}) {
+        Database db;
+        db.indexes["name"] = {};
+        for (size_t i = 0; i < size; i++) {
+            insertRecord(db, {{"name", "name" + std::to_string(i)}, {"age", std::to_string(18 + i % 50)}});
+        }
+
+        double scanTime = 0;
+        double indexTime = 0;
+        for (size_t i = 0; i < LOOKUPS; i++) {
+            Record where = {{"name", "name" + std::to_string(i * size / LOOKUPS)}};
+            std::string usedIndex;
+
+            auto start = Clock::now();
+            std::vector<size_t> scanned = scanTable(db.table, where);
+            auto middle = Clock::now();
+            std::vector<size_t> indexed = findRecords(db, where, usedIndex);
+            auto end = Clock::now();
+
+            if (scanned != indexed) {
+                std::cout << "Error: the index and the full scan disagree.\n";
+                return;
+            }
+            scanTime += Microseconds(middle - start).count();
+            indexTime += Microseconds(end - middle).count();
+        }
+
+        std::ostringstream speedup;
+        speedup << std::fixed << std::setprecision(0) << scanTime / indexTime << "x";
+        std::ostringstream row;
+        row << std::fixed << std::setprecision(2) << std::right
+            << "| " << std::setw(7) << size
+            << " | " << std::setw(14) << scanTime / LOOKUPS
+            << " | " << std::setw(10) << indexTime / LOOKUPS
+            << " | " << std::setw(7) << speedup.str() << " |\n";
+        std::cout << row.str();
+    }
+    std::cout << "Both methods returned the same records every time.\n";
 }
 
 // Carries out a command. QUIT is handled in main because it ends the loop.
-void runCommand(const Command& command, Table& table) {
+void runCommand(const Command& command, Database& db) {
     switch (command.action) {
         case Action::Insert:
-            table.push_back(command.values);
+            insertRecord(db, command.values);
             std::cout << "1 record inserted.\n";
             break;
         case Action::SelectAll:
-            selectAll(table);
+            selectAll(db.table);
             break;
         case Action::SelectWhere:
-            selectWhere(table, command.where);
+            selectWhere(db, command.where);
             break;
         case Action::Update:
-            updateWhere(table, command.where, command.values);
+            std::cout << updateWhere(db, command.where, command.values) << " record(s) updated.\n";
             break;
         case Action::Delete:
-            deleteWhere(table, command.where);
+            std::cout << deleteWhere(db, command.where) << " record(s) deleted.\n";
+            break;
+        case Action::Index:
+            createIndex(db, command.field);
+            break;
+        case Action::Benchmark:
+            runBenchmark();
             break;
         case Action::Help:
             printHelp();
@@ -357,11 +559,12 @@ bool loadTable(const std::string& path, Table& table) {
 int main() {
     std::cout << "Welcome to DataVault! Type HELP to see the commands.\n";
 
-    Table table;
-    if (!loadTable(SAVE_FILE, table)) {
+    Database db;
+    if (!loadTable(SAVE_FILE, db.table)) {
         std::cout << "Fix or move the file, then start again. Nothing was changed.\n";
         return 1;
     }
+    db.indexes[DEFAULT_INDEX] = buildIndex(db.table, DEFAULT_INDEX);
 
     std::string line;
     while (true) {
@@ -373,10 +576,10 @@ int main() {
 
         Command command = parseCommand(tokens);
         if (command.action == Action::Quit) break;
-        runCommand(command, table);
+        runCommand(command, db);
     }
 
-    bool saved = saveTable(SAVE_FILE, table);
+    bool saved = saveTable(SAVE_FILE, db.table);
     std::cout << "Goodbye!\n";
     return saved ? 0 : 1;
 }
